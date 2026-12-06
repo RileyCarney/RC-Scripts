@@ -9,10 +9,10 @@
     agy -i="/ponytail:ponytail-audit, then continue with fixing what ponytail:ponytail-audit finds within the audit itself." --dangerously-skip-permissions
 
     Automatic startup/background execution has been disabled. To run audits manually,
-    use Run-AuditNow.cmd or execute this script interactively with -Force.
+    execute this script interactively or with -Force.
 
 .PARAMETER BaseDirectory
-    Root directory containing repositories. Defaults to the current workign dictionary.
+    Root directory containing repositories. Defaults to the current working directory.
 
 .PARAMETER MinIntervalHours
     Minimum hours required between executions. Defaults to 24.
@@ -28,6 +28,19 @@
 
 .PARAMETER All
     Audits all discovered repositories without prompting for folder selection.
+
+.PARAMETER SkipLint
+    Skips the post-audit linter verification and auto-fix pass.
+
+.PARAMETER LintOnly
+    Skips /ponytail:ponytail-audit and runs only the post-audit linter pass.
+
+.PARAMETER NonInteractive
+    Runs /ponytail:ponytail-audit in non-interactive print mode (-p) so the audit
+    and post-audit linter pass complete unattended without waiting for user input.
+
+.PARAMETER MaxLintIterations
+    Maximum number of linter-fix cycles per repository. Defaults to 3.
 #>
 
 [CmdletBinding()]
@@ -39,7 +52,11 @@ param (
     [string[]]$Folders = @(),
     [switch]$All,
     [string]$StateFile = "",
-    [string]$LogFile = ""
+    [string]$LogFile = "",
+    [switch]$SkipLint,
+    [switch]$LintOnly,
+    [switch]$NonInteractive,
+    [int]$MaxLintIterations = 3
 )
 
 # ---------------------------------------------------------
@@ -110,11 +127,20 @@ else {
 if (-not $shouldRun) { exit 0 }
 
 # Step 2: Validate Environment & Tool Paths
-# 1. Audit Worker Script
-$auditScript = Join-Path $PSScriptRoot "Audit-Repository.ps1"
+# 1. Audit Worker Script & Post-Audit Linter Script
+$auditScript = Join-Path $scriptDir "Audit-Repository.ps1"
 if (-not (Test-Path -LiteralPath $auditScript)) { 
  Write-Log "FATAL: Worker script '$auditScript' does not exist." "ERROR"
 exit 1 }
+
+if (-not $SkipLint) {
+    $lintScript = Join-Path $scriptDir "Invoke-RepoLinter.ps1"
+    if (-not (Test-Path -LiteralPath $lintScript)) {
+        Write-Log "FATAL: Post-audit linter script '$lintScript' does not exist (pass -SkipLint to bypass)." "ERROR"
+        exit 1
+    }
+    Write-Log "Located Post-Audit Linter: $lintScript" "INFO"
+}
 
 # 2. Antigravity CLI (agy)
 $agyPath = $null
@@ -290,7 +316,7 @@ elseif (-not $All    -and `
 # ---------------------------------------------------------
 if (-not $DryRun -and -not $Force) {
     if (-not [Environment]::UserInteractive) {
-        Write-Log "Automatic execution is disabled. Run interactively or supply -Force (e.g. via Run-AuditNow.cmd)." "WARN"; exit 0
+        Write-Log "Automatic execution is disabled. Run interactively or supply -Force." "WARN"; exit 0
     }
 
     Write-Host ""
@@ -306,7 +332,15 @@ $windowTitle = "PonytailDailyAudit"
 
 # We open all repositories in a single dedicated Windows Terminal window using named window -w PonytailDailyAudit
 # Construct the argument list for Windows Terminal
-$wtArgs = @("-w", $windowTitle)
+function Format-ProcessArg {
+    param ([string]$Value)
+    if ($Value -match '[\s";]') {
+        return '"' + ($Value -replace '"', '\"') + '"'
+    }
+    return $Value
+}
+
+$wtArgs = @("-w", (Format-ProcessArg $windowTitle))
 $first  = $true
 
 foreach ($repo in $repositories) {
@@ -315,13 +349,19 @@ foreach ($repo in $repositories) {
 
     $repoDir  = $repo.FullName
     $repoName = $repo.Name
-    $wtArgs += "-d";                $wtArgs += $repoDir
-    $wtArgs += "--title";           $wtArgs += $repoName
-    $wtArgs += $shellPath
+    $wtArgs += "-d";                $wtArgs += (Format-ProcessArg $repoDir)
+    $wtArgs += "--title";           $wtArgs += (Format-ProcessArg $repoName)
+    $wtArgs += (Format-ProcessArg $shellPath)
     $wtArgs += "-NoExit"
     $wtArgs += "-ExecutionPolicy";  $wtArgs += "Bypass"
-    $wtArgs += "-File";             $wtArgs += $auditScript
-    $wtArgs += "-RepoPath";         $wtArgs += $repoDir
+    $wtArgs += "-File";             $wtArgs += (Format-ProcessArg $auditScript)
+    $wtArgs += "-RepoPath";         $wtArgs += (Format-ProcessArg $repoDir)
+    if ($SkipLint)       { $wtArgs += "-SkipLint" }
+    if ($LintOnly)       { $wtArgs += "-LintOnly" }
+    if ($NonInteractive) { $wtArgs += "-NonInteractive" }
+    if ($MaxLintIterations -ne 3) {
+        $wtArgs += "-MaxLintIterations"; $wtArgs += [string]$MaxLintIterations
+    }
 }
 
 # ---------------------------------------------------------
@@ -331,6 +371,7 @@ if ($DryRun) {
     Write-Log "[DryRun] Would execute Windows Terminal with $($repositories.Count) tabs." "INFO"
     Write-Log "[DryRun] Window Name: $windowTitle" "INFO"
     Write-Log "[DryRun] Script Target: $auditScript" "INFO"
+    Write-Log "[DryRun] Post-Audit Linting: $(if ($SkipLint) { 'Disabled (-SkipLint)' } else { "Enabled (MaxLintIterations=$MaxLintIterations, LintOnly=$LintOnly)" })" "INFO"
     Write-Log "[DryRun] Repositories ($($repositories.Count)): $(($repositories | 
                                                                     ForEach-Object { $_.Name }) -join ', ')" "INFO"
 } 
@@ -348,7 +389,7 @@ else {
     $stateData = [ordered]@{ last_run_utc         = $nowUtc.ToString("o")
                              last_run_local       = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
                              total_repositories   = $repositories.Count
-                             repositories         = ($repositories | ForEach-Object { $_.Name })
+                             repositories         = @($repositories | ForEach-Object { $_.Name })
                              status               = "success" }
 
     try { $stateJson = $stateData | ConvertTo-Json -Depth 3
