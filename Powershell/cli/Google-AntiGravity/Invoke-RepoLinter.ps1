@@ -43,40 +43,22 @@ param (
 $ErrorActionPreference = "Continue"
 if ($MaxIterations -lt 1) { $MaxIterations = 1 }
 
+$scriptDir = $PSScriptRoot
+if (-not $scriptDir -and $MyInvocation.MyCommand.Definition) { $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition }
+$commonScript = Join-Path $scriptDir "PonytailAuditCommon.ps1"
+if (-not (Test-Path -LiteralPath $commonScript)) {
+    Write-Error "FATAL: Shared helper script '$commonScript' does not exist."
+    exit 1
+}
+. $commonScript
+
 function Write-LintLog {
     param (
         [string]$Message,
         [ValidateSet("INFO", "WARN", "ERROR", "SUCCESS")]
         [string]$Level = "INFO"
     )
-    $timestamp = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
-    $entry = "[$timestamp] [$Level] [Linter] $Message"
-
-    switch ($Level) {
-        "INFO"    { Write-Host $entry -ForegroundColor Cyan }
-        "WARN"    { Write-Host $entry -ForegroundColor Yellow }
-        "ERROR"   { Write-Host $entry -ForegroundColor Red }
-        "SUCCESS" { Write-Host $entry -ForegroundColor Green }
-    }
-
-    if (-not [string]::IsNullOrWhiteSpace($LogFile)) {
-        try { Add-Content -Path $LogFile -Value $entry -ErrorAction SilentlyContinue } catch {}
-    }
-}
-
-function Resolve-AgyExecutable {
-    param ([string]$PreferredPath)
-
-    if (-not [string]::IsNullOrWhiteSpace($PreferredPath) -and (Test-Path -LiteralPath $PreferredPath)) {
-        return $PreferredPath
-    }
-    $cmd = Get-Command "agy.exe" -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
-
-    $fallback = Join-Path $env:LOCALAPPDATA "agy\bin\agy.exe"
-    if (Test-Path -LiteralPath $fallback) { return $fallback }
-
-    return $null
+    Write-AuditLog -Message $Message -Level $Level -LogFile $LogFile -Tag "Linter"
 }
 
 function Get-RepoFilesByExtension {
@@ -101,6 +83,10 @@ function Get-RepoFilesByExtension {
                 }
             }
             foreach ($subDir in [System.IO.Directory]::GetDirectories($current)) {
+                $dirAttrs = [System.IO.File]::GetAttributes($subDir)
+                if (($dirAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    continue
+                }
                 $dirName = [System.IO.Path]::GetFileName($subDir)
                 if ($excludedDirs -notcontains $dirName) {
                     $stack.Push($subDir)
@@ -153,15 +139,38 @@ function New-LinterResult {
     }
 }
 
-function Find-PythonVenvInterpreter {
-    param ([string]$RootPath)
-
-    $candidates = @(
-        (Join-Path (Join-Path $RootPath ".venv") "Scripts\python.exe"),
-        (Join-Path (Join-Path $RootPath "venv")  "Scripts\python.exe"),
-        (Join-Path (Join-Path $RootPath ".env")  "Scripts\python.exe")
+function Invoke-JsonTool {
+    param (
+        [string]$Executable,
+        [string[]]$Arguments
     )
-    foreach ($candidate in $candidates) {
+
+    $errFile = [System.IO.Path]::GetTempFileName()
+    try {
+        $stdout = (& $Executable @Arguments 2> $errFile | Out-String)
+        $exitCode = $LASTEXITCODE
+        $stderr = if (Test-Path -LiteralPath $errFile) { (Get-Content -LiteralPath $errFile -Raw -ErrorAction SilentlyContinue) } else { "" }
+        return [PSCustomObject]@{
+            Stdout   = $stdout
+            Stderr   = if ($null -eq $stderr) { "" } else { $stderr.Trim() }
+            ExitCode = $exitCode
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $errFile) {
+            Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Find-PythonVenvTool {
+    param (
+        [string]$RootPath,
+        [string]$ExecutableName
+    )
+
+    foreach ($venvDir in @(".venv", "venv", ".env")) {
+        $candidate = Join-Path (Join-Path $RootPath $venvDir) "Scripts\$ExecutableName"
         if (Test-Path -LiteralPath $candidate) {
             return $candidate
         }
@@ -176,15 +185,11 @@ function Invoke-PythonLinters {
     $pyFiles = Get-RepoFilesByExtension -RootPath $RootPath -Extensions @(".py")
     if ($pyFiles.Count -eq 0) { return $results }
 
-    $venvPython = Find-PythonVenvInterpreter -RootPath $RootPath
+    $venvPython = Find-PythonVenvTool -RootPath $RootPath -ExecutableName "python.exe"
 
     # 1. Pyright (Pylance engine)
-    $pyrightPath = $null
-    $localPyright = Join-Path (Join-Path $RootPath ".venv") "Scripts\pyright.exe"
-    if (Test-Path -LiteralPath $localPyright) {
-        $pyrightPath = $localPyright
-    }
-    else {
+    $pyrightPath = Find-PythonVenvTool -RootPath $RootPath -ExecutableName "pyright.exe"
+    if (-not $pyrightPath) {
         $pyrightCmd = Get-Command "pyright" -ErrorAction SilentlyContinue
         if ($pyrightCmd) { $pyrightPath = $pyrightCmd.Source }
     }
@@ -198,8 +203,9 @@ function Invoke-PythonLinters {
         $pyrightArgs += $RootPath
 
         $cmdDisplay = "pyright $($pyrightArgs -join ' ')"
-        $rawOut = (& $pyrightPath @pyrightArgs 2>&1 | Out-String)
-        $exitCode = $LASTEXITCODE
+        $runResult = Invoke-JsonTool -Executable $pyrightPath -Arguments $pyrightArgs
+        $rawOut = $runResult.Stdout
+        $exitCode = $runResult.ExitCode
 
         $diags = New-Object System.Collections.Generic.List[object]
         $errCount = 0
@@ -228,13 +234,15 @@ function Invoke-PythonLinters {
             }
             elseif ($exitCode -ne 0) {
                 $errCount = 1
-                $diags.Add((New-DiagnosticItem -File $RootPath -Severity "error" -Rule "pyright-exec" -Message $rawOut.Trim()))
+                $msg = if ($runResult.Stderr) { $runResult.Stderr } else { $rawOut.Trim() }
+                $diags.Add((New-DiagnosticItem -File $RootPath -Severity "error" -Rule "pyright-exec" -Message $msg))
             }
         }
         catch {
             if ($exitCode -ne 0) {
                 $errCount = 1
-                $diags.Add((New-DiagnosticItem -File $RootPath -Severity "error" -Rule "pyright-parse" -Message "Pyright exited with code $exitCode. Output: $($rawOut.Trim())"))
+                $msg = if ($runResult.Stderr) { $runResult.Stderr } else { $rawOut.Trim() }
+                $diags.Add((New-DiagnosticItem -File $RootPath -Severity "error" -Rule "pyright-parse" -Message "Pyright exited with code $exitCode. Output: $msg"))
             }
         }
 
@@ -247,8 +255,9 @@ function Invoke-PythonLinters {
     # 2. Ruff (if installed)
     $ruffCmd = Get-Command "ruff" -ErrorAction SilentlyContinue
     if ($ruffCmd) {
-        $rawRuff = (& $ruffCmd.Source "check" "--output-format" "json" $RootPath 2>&1 | Out-String)
-        $ruffExit = $LASTEXITCODE
+        $runResult = Invoke-JsonTool -Executable $ruffCmd.Source -Arguments @("check", "--output-format", "json", $RootPath)
+        $rawRuff = $runResult.Stdout
+        $ruffExit = $runResult.ExitCode
         $diags = New-Object System.Collections.Generic.List[object]
         $errCount = 0
 
@@ -265,13 +274,15 @@ function Invoke-PythonLinters {
             }
             elseif ($ruffExit -ne 0) {
                 $errCount = 1
-                $diags.Add((New-DiagnosticItem -File $RootPath -Severity "error" -Rule "ruff-exec" -Message $rawRuff.Trim()))
+                $msg = if ($runResult.Stderr) { $runResult.Stderr } else { $rawRuff.Trim() }
+                $diags.Add((New-DiagnosticItem -File $RootPath -Severity "error" -Rule "ruff-exec" -Message $msg))
             }
         }
         catch {
             if ($ruffExit -ne 0) {
                 $errCount = 1
-                $diags.Add((New-DiagnosticItem -File $RootPath -Severity "error" -Rule "ruff-parse" -Message $rawRuff.Trim()))
+                $msg = if ($runResult.Stderr) { $runResult.Stderr } else { $rawRuff.Trim() }
+                $diags.Add((New-DiagnosticItem -File $RootPath -Severity "error" -Rule "ruff-parse" -Message $msg))
             }
         }
 
@@ -338,25 +349,30 @@ function Invoke-NodeLinters {
             $rawTsc = (& $tscExe "--noEmit" "--pretty" "false" 2>&1 | Out-String)
             $tscExit = $LASTEXITCODE
             $diags = New-Object System.Collections.Generic.List[object]
+            $errCount = 0
+            $warnCount = 0
             if ($tscExit -ne 0) {
                 foreach ($line in ($rawTsc -split "`r?`n")) {
                     if ($line -match "^(.+?)\((\d+),(\d+)\):\s+(error|warning)\s+(TS\d+):\s+(.+)$") {
+                        if ($Matches[4] -eq "warning") { $warnCount++ } else { $errCount++ }
                         $diags.Add((New-DiagnosticItem -File $Matches[1] -Line ([int]$Matches[2]) -Column ([int]$Matches[3]) -Severity $Matches[4] -Rule $Matches[5] -Message $Matches[6]))
                     }
                 }
                 if ($diags.Count -eq 0) {
+                    $errCount = 1
                     $diags.Add((New-DiagnosticItem -File $RootPath -Severity "error" -Rule "tsc" -Message $rawTsc.Trim()))
                 }
             }
-            $results += New-LinterResult -Linter "TypeScript (tsc)" -Language "TypeScript" -Command "tsc --noEmit" -ErrorCount $diags.Count -WarningCount 0 -Diagnostics $diags.ToArray()
+            $results += New-LinterResult -Linter "TypeScript (tsc)" -Language "TypeScript" -Command "tsc --noEmit" -ErrorCount $errCount -WarningCount $warnCount -Diagnostics $diags.ToArray()
         }
     }
 
     # 2. ESLint (only if locally installed in node_modules)
     $localEslint = Join-Path $RootPath "node_modules\.bin\eslint.cmd"
     if (Test-Path -LiteralPath $localEslint) {
-        $rawEslint = (& $localEslint "--format" "json" "." 2>&1 | Out-String)
-        $eslintExit = $LASTEXITCODE
+        $runResult = Invoke-JsonTool -Executable $localEslint -Arguments @("--format", "json", ".")
+        $rawEslint = $runResult.Stdout
+        $eslintExit = $runResult.ExitCode
         $diags = New-Object System.Collections.Generic.List[object]
         $errCount = 0
         $warnCount = 0
@@ -375,13 +391,15 @@ function Invoke-NodeLinters {
             }
             elseif ($eslintExit -gt 1) {
                 $errCount = 1
-                $diags.Add((New-DiagnosticItem -File $RootPath -Severity "error" -Rule "eslint-exec" -Message $rawEslint.Trim()))
+                $msg = if ($runResult.Stderr) { $runResult.Stderr } else { $rawEslint.Trim() }
+                $diags.Add((New-DiagnosticItem -File $RootPath -Severity "error" -Rule "eslint-exec" -Message $msg))
             }
         }
         catch {
             if ($eslintExit -ne 0) {
                 $errCount = 1
-                $diags.Add((New-DiagnosticItem -File $RootPath -Severity "error" -Rule "eslint-parse" -Message $rawEslint.Trim()))
+                $msg = if ($runResult.Stderr) { $runResult.Stderr } else { $rawEslint.Trim() }
+                $diags.Add((New-DiagnosticItem -File $RootPath -Severity "error" -Rule "eslint-parse" -Message $msg))
             }
         }
         $results += New-LinterResult -Linter "ESLint" -Language "JavaScript/TypeScript" -Command "eslint --format json ." -ErrorCount $errCount -WarningCount $warnCount -Diagnostics $diags.ToArray()

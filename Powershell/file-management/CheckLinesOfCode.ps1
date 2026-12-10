@@ -462,19 +462,24 @@ $stopwatch.Stop()
 
 $summary = @(ConvertTo-ExtensionSummary -FileRecords $scanResult.Files)
 
+foreach ($errText in $scanResult.Errors) {
+    Write-Verbose $errText
+}
+
 if ($PassThru) {
     if ($Detailed) {
-        $detailedOut = foreach ($f in ($scanResult.Files | Sort-Object -Property @{ Expression = "TotalLines"; Descending = $true }, @{ Expression = "FilePath"; Descending = $false })) {
-            [PSCustomObject]@{
-                RelativePath  = Get-RelativeDisplayPath -RootPath $rootFullPath -FullPath $f.FilePath
-                FullPath      = $f.FilePath
-                Extension     = $f.Extension
-                TotalLines    = $f.TotalLines
-                NonEmptyLines = $f.NonEmptyLines
-                BlankLines    = $f.BlankLines
+        if ($scanResult.Files.Count -gt 0) {
+            foreach ($f in ($scanResult.Files | Sort-Object -Property @{ Expression = "TotalLines"; Descending = $true }, @{ Expression = "FilePath"; Descending = $false })) {
+                [PSCustomObject]@{
+                    RelativePath  = Get-RelativeDisplayPath -RootPath $rootFullPath -FullPath $f.FilePath
+                    FullPath      = $f.FilePath
+                    Extension     = $f.Extension
+                    TotalLines    = $f.TotalLines
+                    NonEmptyLines = $f.NonEmptyLines
+                    BlankLines    = $f.BlankLines
+                }
             }
         }
-        $detailedOut
     }
     else {
         $summary
@@ -540,8 +545,5 @@ else {
 
 if ($scanResult.Errors.Count -gt 0) {
     Write-Host "  Warnings: $($scanResult.Errors.Count) item(s) could not be read. Re-run with -Verbose for details." -ForegroundColor Yellow
-    foreach ($errText in $scanResult.Errors) {
-        Write-Verbose $errText
-    }
     Write-Host ""
 }

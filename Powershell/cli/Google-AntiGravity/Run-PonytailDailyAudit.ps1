@@ -69,6 +69,13 @@ if (-not $StateFile) { $StateFile = Join-Path $scriptDir "last_run.json" }
 if (-not $LogFile) { $LogFile = Join-Path $scriptDir "daily_audit.log" }
 if ([string]::IsNullOrWhiteSpace($BaseDirectory)) { $BaseDirectory = (Get-Location).Path }
 
+$commonScript = Join-Path $scriptDir "PonytailAuditCommon.ps1"
+if (-not (Test-Path -LiteralPath $commonScript)) {
+    Write-Error "FATAL: Shared helper script '$commonScript' does not exist."
+    exit 1
+}
+. $commonScript
+
 # ---------------------------------------------------------
 # Logging Helper
 # ---------------------------------------------------------
@@ -78,17 +85,7 @@ function Write-Log {
         [ValidateSet("INFO", "WARN", "ERROR", "SUCCESS")]
         [string]$Level = "INFO"
     )
-    $timestamp = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
-    $logEntry  = "[$timestamp] [$Level] $Message"
-    if ([Environment]::UserInteractive) {
-        switch ($Level) { "INFO"    { Write-Host $logEntry -ForegroundColor Cyan }
-                          "WARN"    { Write-Host $logEntry -ForegroundColor Yellow }
-                          "ERROR"   { Write-Host $logEntry -ForegroundColor Red }
-                          "SUCCESS" { Write-Host $logEntry -ForegroundColor Green } } }
-
-    # Append to log file
-    try { Add-Content -Path $LogFile -Value $logEntry -ErrorAction SilentlyContinue } 
-    catch {}
+    Write-AuditLog -Message $Message -Level $Level -LogFile $LogFile -RespectInteractive
 }
 
 Write-Log "---------------------------------------------------------"
@@ -143,12 +140,8 @@ if (-not $SkipLint) {
 }
 
 # 2. Antigravity CLI (agy)
-$agyPath = $null
-$agyCmd  = Get-Command "agy.exe" -ErrorAction SilentlyContinue
-if ($agyCmd) { $agyPath = $agyCmd.Source } 
-elseif (Test-Path "$env:LOCALAPPDATA\agy\bin\agy.exe") { $agyPath = "$env:LOCALAPPDATA\agy\bin\agy.exe" }
-
-if (-not $agyPath -or -not (Test-Path -LiteralPath $agyPath)) {
+$agyPath = Resolve-AgyExecutable
+if (-not $agyPath) {
  Write-Log "FATAL: Antigravity CLI ('agy.exe') was not found in PATH or at '$env:LOCALAPPDATA\agy\bin\agy.exe'." "ERROR"
  exit 1 }
 Write-Log "Located Antigravity CLI: $agyPath" "INFO"
@@ -335,7 +328,8 @@ $windowTitle = "PonytailDailyAudit"
 function Format-ProcessArg {
     param ([string]$Value)
     if ($Value -match '[\s";]') {
-        return '"' + ($Value -replace '"', '\"') + '"'
+        $escaped = ($Value -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1'
+        return '"' + $escaped + '"'
     }
     return $Value
 }
@@ -402,3 +396,4 @@ else {
 
 Write-Log "Daily Audit Startup check completed successfully." "SUCCESS"
 Write-Log "---------------------------------------------------------"
+exit 0

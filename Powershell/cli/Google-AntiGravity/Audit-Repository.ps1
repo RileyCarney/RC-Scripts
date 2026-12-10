@@ -54,16 +54,18 @@ Write-Host "=================================================================" -
 Write-Host ""
 
 # Locate Antigravity CLI (agy)
-$agyPath = $null
-$agyCmd = Get-Command "agy.exe" -ErrorAction SilentlyContinue
-if ($agyCmd) { $agyPath = $agyCmd.Source } 
-elseif (Test-Path "$env:LOCALAPPDATA\agy\bin\agy.exe") { $agyPath = "$env:LOCALAPPDATA\agy\bin\agy.exe" }
-
-if (-not $agyPath -or -not (Test-Path -LiteralPath $agyPath)) { Write-Host "FATAL: Antigravity CLI ('agy.exe') was not found." -ForegroundColor Red; exit 1 }
-
 $scriptDir = $PSScriptRoot
 if (-not $scriptDir -and $MyInvocation.MyCommand.Definition) { $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition }
+$commonScript = Join-Path $scriptDir "PonytailAuditCommon.ps1"
+if (-not (Test-Path -LiteralPath $commonScript)) { Write-Host "FATAL: Shared helper script '$commonScript' was not found." -ForegroundColor Red; exit 1 }
+. $commonScript
+
+$agyPath = Resolve-AgyExecutable
+if (-not $agyPath) { Write-Host "FATAL: Antigravity CLI ('agy.exe') was not found." -ForegroundColor Red; exit 1 }
+
 $logFilePath = Join-Path $scriptDir "daily_audit.log"
+
+$pipelineFailed = $false
 
 if (-not $LintOnly) {
     $prompt = "/ponytail:ponytail-audit, then continue with fixing what ponytail:ponytail-audit finds within the audit itself."
@@ -80,6 +82,10 @@ if (-not $LintOnly) {
     else {
         & "$agyPath" -i="$prompt" --dangerously-skip-permissions
     }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "WARN: Antigravity CLI exited with code $LASTEXITCODE." -ForegroundColor Yellow
+        $pipelineFailed = $true
+    }
 }
 else {
     Write-Host "'-LintOnly' enabled: Skipping /ponytail:ponytail-audit phase." -ForegroundColor Yellow
@@ -92,6 +98,10 @@ if (-not $SkipLint) {
     }
     else {
         & $lintScript -RepoPath $repoItem.FullName -MaxIterations $MaxLintIterations -AgyPath $agyPath -LogFile $logFilePath
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "ERROR: Post-audit linter exited with code $LASTEXITCODE." -ForegroundColor Red
+            $pipelineFailed = $true
+        }
     }
 }
 else {
@@ -100,5 +110,10 @@ else {
 
 Write-Host ""
 Write-Host "=================================================================" -ForegroundColor Cyan
+if ($pipelineFailed) {
+    Write-Host "  Audit Pipeline Failed for: $repoName" -ForegroundColor Red
+    Write-Host "=================================================================" -ForegroundColor Cyan
+    exit 1
+}
 Write-Host "  Completed Audit Pipeline for: $repoName" -ForegroundColor Green
 Write-Host "=================================================================" -ForegroundColor Cyan
